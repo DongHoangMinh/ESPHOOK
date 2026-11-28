@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "test_esp_main.c"
     INCLUDE_DIRS "."
-    REQUIRES esp_wifi esp_event esp_netif nvs_flash esp_timer driver
+    REQUIRES esp_wifi esp_event esp_netif nvs_flash esp_timer driver esp_ringbuf
 )
 
 target_link_options(${COMPONENT_LIB} PUBLIC

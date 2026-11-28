@@ -1,10 +1,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdbool.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/queue.h"
+#include "freertos/ringbuf.h"
 #include "driver/uart.h"
 #include "esp_system.h"
 #include "esp_mac.h"
@@ -24,80 +25,124 @@
 #define TARGET_PORT 8080
 
 #define MAX_FRAME 2000
-#define QUEUE_DEPTH 64
+#define RINGBUF_SIZE (32 * 1024) /* Ring buffer chứa bản tin DATA */
 
 #define PCAP_UART_NUM UART_NUM_0
+#define UART_TX_BUF_SIZE 8192
+
+/*
+ * ===================== HAI MỨC ƯU TIÊN =====================
+ * Mức 1 (cao nhất): capture() chạy inline trong hook Wi-Fi/LwIP.
+ *     - Ghi TRỰC TIẾP frame vào ring buffer (không malloc, không copy trung gian).
+ *     - Sau khi đẩy xong vào ring buffer mới chốt thời gian thực thi,
+ *       chỉ ghi exec_us vào bảng slot tĩnh (không gọi thêm API nào).
+ * Mức 2 (thấp): uart_tx_task lấy bản tin DATA từ ring buffer, gửi qua UART,
+ *     rồi đọc slot để dựng và gửi bản tin TIME (raw capture + thời gian giám sát).
+ * ============================================================
+ *
+ * Định dạng bản tin UART (little-endian, packed). Item trong ring buffer
+ * CHÍNH LÀ bản tin DATA -> task mức 2 chỉ việc uart_write_bytes().
+ *
+ *   Header chung (8B): sync=0x5AA5 (u16) | type (u8) | dir (u8) | seq (u32)
+ *   DATA  (type=0x01): header | ts_us (i64) | len (u16) | data[len]
+ *   TIME  (type=0x02): header | exec_us (u32)
+ *
+ *   dir: 0 = RX, 1 = TX.  seq dùng để PC ghép DATA <-> TIME và phát hiện drop.
+ */
+#define FRAME_SYNC 0x5AA5
+#define FRAME_TYPE_DATA 0x01
+#define FRAME_TYPE_TIME 0x02
+
+#define CAPTURE_TASK_PRIO 3 /* Mức ưu tiên 2: thấp hơn Wi-Fi/LwIP/test task */
+
+typedef struct __attribute__((packed))
+{
+    uint16_t sync;
+    uint8_t type;
+    uint8_t dir;
+    uint32_t seq;
+} frame_hdr_t;
+
+typedef struct __attribute__((packed))
+{
+    frame_hdr_t h;
+    int64_t ts_us; /* esp_timer lúc bắt đầu capture */
+    uint16_t len;
+    uint8_t data[];
+} data_frame_t;
+
+typedef struct __attribute__((packed))
+{
+    frame_hdr_t h;
+    uint32_t exec_us; /* Thời gian thực thi capture() (us) */
+} time_frame_t;
+
+/*
+ * Bảng slot thời gian: capture() chỉ ghi exec_us vào slot[seq % N] (2 lệnh store),
+ * KHÔNG gọi API ring buffer lần 2 -> ảnh hưởng tối thiểu tới hàm __real_*.
+ * uart_tx_task (mức 2) tự đọc slot và dựng bản tin TIME gửi lên PC.
+ * tag = seq + 1 (0 = slot trống) để consumer biết slot đúng là của seq đang xét.
+ * N phải lớn hơn số item tối đa nằm trong ring buffer (~800 với 32 KB).
+ */
+#define EXEC_SLOTS 1024 /* Lũy thừa của 2 */
 
 typedef struct
 {
-    uint16_t len;
-    uint32_t exec_time_us; /* Thời gian thực thi hàm capture (us) */
-    uint8_t data[];
-} pkt_t;
+    uint32_t tag;
+    uint32_t exec_us;
+} exec_slot_t;
 
-static QueueHandle_t pkt_q;
+static RingbufHandle_t s_rb;
+static uint32_t s_seq;
+static exec_slot_t s_exec[EXEC_SLOTS];
 
-// --- CẤU TRÚC HEADER PCAP CHUẨN ---
-typedef struct __attribute__((packed))
-{
-    uint32_t magic_number;  /* 0xa1b2c3d4 */
-    uint16_t version_major; /* 2 */
-    uint16_t version_minor; /* 4 */
-    int32_t thiszone;       /* GMT = 0 */
-    uint32_t sigfigs;       /* 0 */
-    uint32_t snaplen;       /* Max len = 65535 */
-    uint32_t network;       /* Ethernet = 1 */
-} pcap_global_header_t;
-
-typedef struct __attribute__((packed))
-{
-    uint32_t ts_sec;   /* Phần giây của exec_time_us */
-    uint32_t ts_usec;  /* Phần micro-giây của exec_time_us */
-    uint32_t incl_len; /* Độ dài frame trong PCAP */
-    uint32_t orig_len; /* Độ dài frame thực tế */
-} pcap_packet_header_t;
-
-static void send_pcap_global_header(void)
-{
-    pcap_global_header_t gh = {
-        .magic_number = 0xa1b2c3d4,
-        .version_major = 2,
-        .version_minor = 4,
-        .thiszone = 0,
-        .sigfigs = 0,
-        .snaplen = 65535,
-        .network = 1};
-    uart_write_bytes(PCAP_UART_NUM, (const char *)&gh, sizeof(gh));
-}
-
-// Hàm capture dữ liệu và đo thời gian thực thi (Execution Time)
+// MỨC ƯU TIÊN 1: capture trực tiếp vào ring buffer, đo thời gian sau khi đẩy
 static inline void capture(uint8_t dir, const void *buf, size_t len)
 {
     int64_t t_start = esp_timer_get_time();
 
-    if (buf == NULL || len < 14 || len > MAX_FRAME || pkt_q == NULL)
+    if (buf == NULL || len < 14 || len > MAX_FRAME || s_rb == NULL)
         return;
 
-    pkt_t *p = malloc(sizeof(pkt_t) + len);
-    if (p == NULL)
+    // seq cấp trước khi acquire -> nếu ring đầy thì PC thấy "lỗ" seq = drop
+    uint32_t seq = __atomic_fetch_add(&s_seq, 1, __ATOMIC_RELAXED);
+
+    // Xin vùng nhớ ngay trong ring buffer (không chờ, đầy thì drop để không block Wi-Fi/LwIP)
+    data_frame_t *f = NULL;
+    if (xRingbufferSendAcquire(s_rb, (void **)&f, sizeof(data_frame_t) + len, 0) != pdTRUE)
         return;
 
-    p->len = (uint16_t)len;
-    memcpy(p->data, buf, len);
+    f->h.sync = FRAME_SYNC;
+    f->h.type = FRAME_TYPE_DATA;
+    f->h.dir = dir;
+    f->h.seq = seq;
+    f->ts_us = t_start;
+    f->len = (uint16_t)len;
+    memcpy(f->data, buf, len); // copy duy nhất: frame gốc -> ring buffer
 
-    // Chốt thời gian hoàn tất xử lý bộ nhớ trước khi đẩy vào queue
-    int64_t t_end = esp_timer_get_time();
-    p->exec_time_us = (uint32_t)(t_end - t_start);
+    xRingbufferSendComplete(s_rb, f);
 
-    // Đẩy vào queue (không chờ), nếu queue đầy thì drop để tránh block Wi-Fi/LwIP
-    if (xQueueSend(pkt_q, &p, 0) != pdTRUE)
-    {
-        free(p);
-    }
+    // Sau khi đã đẩy vào ring buffer mới tính thời gian thực thi capture
+    uint32_t exec_us = (uint32_t)(esp_timer_get_time() - t_start);
+
+    // Chỉ lưu vào slot; việc dựng/gửi bản tin TIME do uart_tx_task đảm nhận
+    exec_slot_t *s = &s_exec[seq & (EXEC_SLOTS - 1)];
+    s->exec_us = exec_us;
+    __atomic_store_n(&s->tag, seq + 1, __ATOMIC_RELEASE); // publish sau khi exec_us đã ghi
 }
 
-// --- CÁC HÀM HOOK LWIP / WI-FI ---
-extern esp_err_t __real_esp_netif_receive(esp_netif_t *n, void *buffer, size_t len, void *eb);
+// Đọc exec_us của seq từ bảng slot; false nếu slot chưa ghi hoặc đã bị seq khác đè
+static bool exec_slot_read(uint32_t seq, uint32_t *exec_us)
+{
+    exec_slot_t *s = &s_exec[seq & (EXEC_SLOTS - 1)];
+    if (__atomic_load_n(&s->tag, __ATOMIC_ACQUIRE) != seq + 1)
+        return false;
+    *exec_us = s->exec_us;
+    // Kiểm tra lại: nếu producer đè slot trong lúc đọc thì bỏ giá trị
+    return __atomic_load_n(&s->tag, __ATOMIC_ACQUIRE) == seq + 1;
+}
+
+ extern esp_err_t __real_esp_netif_receive(esp_netif_t *n, void *buffer, size_t len, void *eb);
 esp_err_t __wrap_esp_netif_receive(esp_netif_t *n, void *buffer, size_t len, void *eb)
 {
     capture(0, buffer, len);
@@ -118,29 +163,38 @@ esp_err_t __wrap_esp_wifi_internal_tx_by_ref(wifi_interface_t ifx, void *buffer,
     return __real_esp_wifi_internal_tx_by_ref(ifx, buffer, len, netstack_buf);
 }
 
-// --- TASK ĐẨY DỮ LIỆU RA UART ---
-static void pkt_task(void *pv)
+// MỨC ƯU TIÊN 2: đẩy raw capture + thời gian giám sát qua UART lên PC
+static void uart_tx_task(void *pv)
 {
-    pkt_t *p;
-    send_pcap_global_header();
-
     while (1)
     {
-        if (xQueueReceive(pkt_q, &p, portMAX_DELAY) == pdTRUE)
+        size_t size = 0;
+        void *item = xRingbufferReceive(s_rb, &size, portMAX_DELAY);
+        if (item == NULL)
+            continue;
+
+        // Item đã đúng định dạng bản tin DATA -> gửi nguyên khối
+        const data_frame_t *f = (const data_frame_t *)item;
+        uint32_t seq = f->h.seq;
+        uint8_t dir = f->h.dir;
+        uart_write_bytes(PCAP_UART_NUM, (const char *)item, size);
+        vRingbufferReturnItem(s_rb, item);
+
+        // Dựng bản tin TIME từ bảng slot. Producer ghi slot ngay sau SendComplete,
+        // nên hầu như luôn có sẵn; nếu chưa (producer bị preempt) thì chờ 1 tick rồi thử lại.
+        uint32_t exec_us;
+        if (!exec_slot_read(seq, &exec_us))
         {
-            pcap_packet_header_t ph;
-            // Đưa trực tiếp exec_time_us vào trường Time của PCAP
-            ph.ts_sec = p->exec_time_us / 1000000UL;
-            ph.ts_usec = p->exec_time_us % 1000000UL;
-            ph.incl_len = p->len;
-            ph.orig_len = p->len;
-
-            // Gửi Packet Header (16 bytes) + Payload gốc
-            uart_write_bytes(PCAP_UART_NUM, (const char *)&ph, sizeof(ph));
-            uart_write_bytes(PCAP_UART_NUM, (const char *)p->data, p->len);
-
-            free(p);
+            vTaskDelay(1);
+            if (!exec_slot_read(seq, &exec_us))
+                continue; // PC sẽ hiển thị capture_exec_us=N/A
         }
+
+        time_frame_t t = {
+            .h = {.sync = FRAME_SYNC, .type = FRAME_TYPE_TIME, .dir = dir, .seq = seq},
+            .exec_us = exec_us,
+        };
+        uart_write_bytes(PCAP_UART_NUM, (const char *)&t, sizeof(t));
     }
 }
 
@@ -253,10 +307,11 @@ void app_main(void)
         .stop_bits = UART_STOP_BITS_1,
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE};
     uart_param_config(PCAP_UART_NUM, &uart_config);
-    uart_driver_install(PCAP_UART_NUM, 4096, 0, 0, NULL, 0);
+    uart_driver_install(PCAP_UART_NUM, 4096, UART_TX_BUF_SIZE, 0, NULL, 0);
 
-    pkt_q = xQueueCreate(QUEUE_DEPTH, sizeof(pkt_t *));
-    xTaskCreate(pkt_task, "pkt_task", 4096, NULL, 4, NULL);
+    s_rb = xRingbufferCreate(RINGBUF_SIZE, RINGBUF_TYPE_NOSPLIT);
+    ESP_ERROR_CHECK(s_rb ? ESP_OK : ESP_ERR_NO_MEM);
+    xTaskCreate(uart_tx_task, "uart_tx_task", 4096, NULL, CAPTURE_TASK_PRIO, NULL);
 
     wifi_init_sta();
 }
