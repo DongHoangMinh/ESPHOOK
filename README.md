@@ -1,6 +1,6 @@
 ﻿# ESP32 Node Monitor
 
-Firmware ESP32 thu các frame mạng đi qua một số điểm trong network stack/Wi-Fi driver. Frame được ghi **thẳng vào FreeRTOS ring buffer**, đo thời gian thực thi hàm capture, rồi gửi qua UART0 theo một giao thức nhị phân đơn giản. Script Python trên máy tính đọc luồng này, ghép mỗi frame với thời gian capture tương ứng, đẩy lên Wireshark dạng **pcapng** (timestamp thực, hướng RX/TX, thời gian capture trong comment), đồng thời xuất thống kê thời gian capture cho các gói UDP thử nghiệm.
+Firmware ESP32 thu các frame mạng đi qua một số điểm trong network stack/Wi-Fi driver. Hàm `capture()` được giữ **tối giản**: chỉ chép raw frame vào FreeRTOS ring buffer và đo thời gian thực thi của chính nó (`exec_us`), không timestamp, không số thứ tự. Task ưu tiên thấp gửi frame qua UART0; script Python trên máy tính đọc luồng này, đẩy lên Wireshark dạng **pcapng** (`exec_us` trong comment) và thống kê thời gian capture của các gói UDP thử nghiệm.
 
 > **Giới hạn quan trọng:** Đây không phải Wi-Fi monitor mode và không thu toàn bộ frame 802.11 trong không khí. Firmware chỉ quan sát dữ liệu đi qua các hook được liên kết vào ESP-IDF của chính thiết bị. Nội dung frame thu được phụ thuộc vị trí và định dạng dữ liệu tại các hook này.
 
@@ -9,39 +9,36 @@ Firmware ESP32 thu các frame mạng đi qua một số điểm trong network st
 - Firmware ESP-IDF chạy trên ESP32, kết nối Wi-Fi ở chế độ Station với IP tĩnh.
 - Các linker wrapper chặn đường nhận/truyền frame và gọi `capture()`.
 - Hai mức ưu tiên xử lý:
-  - **Mức 1 – `capture()`**: chạy inline trong hook, copy frame trực tiếp vào ring buffer, đo thời gian thực thi và chỉ ghi kết quả vào một bảng slot tĩnh.
-  - **Mức 2 – `uart_tx_task`**: task ưu tiên thấp, gửi bản tin DATA từ ring buffer qua UART, rồi đọc bảng slot để dựng và gửi bản tin TIME.
-- `esp32_wireshark.py`: đọc UART, ghép DATA ↔ TIME theo `seq`, đẩy pcapng vào Wireshark, phát UDP thử nghiệm từ PC và ghi bốn file CSV.
+  - **Mức 1 – `capture()`**: chạy inline trong hook: xin chỗ trong ring buffer, `memcpy` frame, ghi `exec_us` vào 4 byte đầu item rồi complete.
+  - **Mức 2 – `uart_tx_task`**: task ưu tiên thấp, lấy frame từ ring buffer, thêm khung `sync + len` rồi gửi `exec_us + frame` qua UART.
+- `esp32_wireshark.py`: đọc UART, tách `exec_us` và frame, gắn thời gian lúc PC nhận, đẩy pcapng vào Wireshark, phát UDP thử nghiệm từ PC và ghi bốn file CSV.
 
 ## Kiến trúc luồng dữ liệu
 
 ```text
 ESP-IDF / Wi-Fi
-  ├─ esp_netif_receive()                  (RX hook, dir=0)
-  ├─ esp_wifi_internal_tx()               (TX hook, dir=1)
-  └─ esp_wifi_internal_tx_by_ref()        (TX hook, dir=1)
+  ├─ esp_netif_receive()                  (RX hook)
+  ├─ esp_wifi_internal_tx()               (TX hook)
+  └─ esp_wifi_internal_tx_by_ref()        (TX hook)
              │
              ▼
   [MỨC 1] capture():
-     t_start ─► cấp seq ─► xRingbufferSendAcquire()
-             ─► ghi header + memcpy frame thẳng vào ring buffer
-             ─► xRingbufferSendComplete()
-             ─► exec_us = now - t_start
-             ─► s_exec[seq % 1024] = {seq+1, exec_us}   (2 lệnh store)
+     t0 ─► xRingbufferSendAcquire(4 + len)
+        ─► memcpy frame vào item
+        ─► item[0] = exec_us = now - t0
+        ─► xRingbufferSendComplete()
              │
              ▼
-  Ring buffer NOSPLIT 32 KB  (item = bản tin DATA hoàn chỉnh)
+  Ring buffer NOSPLIT 32 KB  (item = exec_us | raw frame)
              │
              ▼
   [MỨC 2] uart_tx_task (prio 3):
-     xRingbufferReceive ─► uart_write_bytes(DATA)
-     ─► đọc s_exec[seq] ─► uart_write_bytes(TIME)
+     xRingbufferReceive ─► uart_write_bytes(A5 5A | len | exec_us | data)
              │ UART0, 921600 baud, 8N1
              ▼
   esp32_wireshark.py
-     ├─ FrameParser: tách DATA / TIME, tự đồng bộ theo sync 0x5AA5
-     ├─ ghép DATA ↔ TIME theo seq
-     ├─► Wireshark (stdin, pcapng: timestamp thực + hướng + comment exec_us)
+     ├─ FrameParser: tách frame, tự đồng bộ theo sync A5 5A
+     ├─► Wireshark (stdin, pcapng, timestamp = giờ PC lúc nhận, comment exec_us)
      └─► lọc UDP port 8080 ─► thống kê, 4 file CSV
 ```
 
@@ -49,42 +46,34 @@ Các wrapper gọi `capture()` rồi chuyển tiếp lời gọi đến hàm th�
 
 Điểm chính của thiết kế:
 
-- **Không `malloc`, không copy trung gian**: vùng nhớ được xin ngay trong ring buffer (`xRingbufferSendAcquire`), frame gốc chỉ được `memcpy` đúng một lần.
-- **Không chặn Wi-Fi/LwIP**: mọi thao tác ring buffer dùng timeout 0; ring buffer đầy thì frame bị bỏ.
-- **Thời gian đo sau khi đẩy**: `exec_us` bao gồm kiểm tra, acquire, copy và `SendComplete`. Vì item đã thuộc về consumer sau khi complete, không được ghi thêm vào item đó.
-- **`capture()` không tự gửi bản tin TIME**: nó chỉ ghi `exec_us` vào bảng `s_exec[1024]` (slot `seq % 1024`, tag `seq + 1`, store có release). Việc này không gọi API và không lấy lock, nên ảnh hưởng tối thiểu tới hàm `__real_*`. `uart_tx_task` đọc slot sau khi gửi DATA; nếu slot chưa sẵn (producer bị preempt) thì chờ 1 tick rồi thử lại, vẫn không có thì bỏ TIME.
-- **Item trong ring buffer chính là bản tin DATA**: task mức 2 không cần đóng gói lại.
+- **Một lần copy, không buffer tạm**: vùng nhớ được xin ngay trong ring buffer (`xRingbufferSendAcquire`), frame gốc chỉ được `memcpy` một lần. Không `malloc`.
+- **`exec_us` nằm ngay trong item**: ghi vào 4 byte đầu item trước `xRingbufferSendComplete` (sau complete item đã thuộc về consumer, không được ghi nữa). Vì vậy không cần số thứ tự, bảng phụ hay bản tin thời gian riêng.
+- **`exec_us` đo những gì**: từ đầu `capture()` qua `SendAcquire` và `memcpy`, tới ngay trước `SendComplete`. Không tính phần `SendComplete`.
+- **Không chặn Wi-Fi/LwIP**: timeout 0; ring buffer đầy (hoặc frame quá lớn) thì frame bị bỏ.
+- **Mọi việc khác dời khỏi hook**: đóng khung UART do `uart_tx_task` làm; timestamp và chiều RX/TX do PC suy ra.
 
 ## Giao thức UART
 
-UART0 là kênh nhị phân thuần. Mọi trường đều little-endian, packed.
+UART0 là kênh nhị phân thuần:
 
-| Bản tin | Bố cục | Kích thước |
+| Trường | Kích thước | Ghi chú |
 |---|---|---|
-| Header chung | `sync` u16 = `0x5AA5` (byte `A5 5A`) · `type` u8 · `dir` u8 · `seq` u32 | 8 B |
-| DATA (`type=0x01`) | header · `ts_us` i64 · `len` u16 · `data[len]` | 18 B + `len` |
-| TIME (`type=0x02`) | header · `exec_us` u32 | 12 B |
+| `sync` | 2 B | Byte `A5 5A` |
+| `len` | 2 B | u16 little-endian, độ dài frame |
+| `exec_us` | 4 B | u32 little-endian, thời gian thực thi `capture()` (µs) |
+| `data` | `len` B | Raw frame tại hook (Ethernet) |
 
-- `dir`: `0` = RX, `1` = TX.
-- `seq`: tăng nguyên tử cho mỗi lần gọi `capture()` hợp lệ, cấp **trước** khi acquire. Nếu ring buffer đầy, seq đó bị bỏ, nên PC thấy "lỗ" seq và đếm được số frame bị drop.
-- `ts_us`: giá trị `esp_timer_get_time()` lúc bắt đầu capture (thời gian từ lúc boot).
-- `exec_us`: thời gian thực thi `capture()` tính đến sau khi frame đã nằm trong ring buffer.
-
-Bản TIME do `uart_tx_task` gửi ngay sau bản DATA cùng `seq`. Do RX và TX có thể được capture từ các task khác nhau, thứ tự giữa các seq trên UART có thể hơi xáo trộn; script ghép theo `seq` nên không bị ảnh hưởng.
-
-Log ASCII của bootloader có thể xuất hiện trên UART0 khi khởi động; parser tự bỏ qua nhờ tìm `sync` và kiểm tra tính hợp lệ (`type`, `dir`, `len` trong 14…2000, `exec_us` ≤ 1 s).
+Log ASCII của bootloader có thể xuất hiện trên UART0 khi khởi động; parser tự bỏ qua nhờ tìm `sync` và kiểm tra `len` trong khoảng 14…2000 và `exec_us` ≤ 1 s.
 
 ## Hiển thị trong Wireshark
 
-Script phát định dạng **pcapng** vào `Wireshark -k -i -`:
+Script phát định dạng **pcapng** (LINKTYPE_ETHERNET) vào `Wireshark -k -i -`:
 
-- **Time**: thời gian thực, tính bằng giờ PC lúc nhận frame DATA đầu tiên cộng với độ lệch `ts_us` của ESP32.
-- **Hướng gói**: lưu trong `epb_flags` (inbound = RX, outbound = TX).
-- **Comment** mỗi gói: `seq=<n> dir=<RX|TX> capture_exec_us=<us>`.
+- **Time**: giờ PC lúc nhận frame qua UART.
+- **Comment** mỗi gói: `capture_exec_us=<us>`.
+- Chiều RX/TX xem qua cột Source/Destination.
 
-Để thêm cột thời gian capture: chọn một gói → mở mục **Packet comments** trong cây chi tiết → chuột phải lên comment → **Apply as Column**. Trường lọc tương ứng là `frame.comment`, ví dụ: `frame.comment contains "dir=TX"`.
-
-Nếu sau 0,5 s một frame DATA vẫn không có TIME đi kèm (TIME bị drop), script vẫn đẩy frame lên Wireshark với `capture_exec_us=N/A`; frame này không được tính vào thống kê.
+Để thêm cột thời gian capture: chọn một gói → mở mục **Packet comments** trong cây chi tiết → chuột phải lên comment → **Apply as Column**. Trường lọc tương ứng là `frame.comment`.
 
 ## Yêu cầu
 
@@ -105,7 +94,7 @@ Nếu sau 0,5 s một frame DATA vẫn không có TIME đi kèm (TIME bị drop)
 
 - ESP-IDF (dự án đang dùng 5.3.x) đã cài và khởi tạo môi trường.
 - Python 3.
-- Wireshark (bản có hỗ trợ pcapng qua pipe; mọi bản hiện hành đều hỗ trợ).
+- Wireshark (đọc pcapng qua pipe stdin).
 - Thư viện Python:
 
 ```powershell
@@ -127,15 +116,13 @@ IP tĩnh được đặt trong `wifi_init_sta()`. Không commit mật khẩu Wi-
 
 | Thông số | Giá trị | Ý nghĩa |
 |---|---:|---|
-| `MAX_FRAME` | 2000 byte | Frame lớn hơn bị bỏ qua |
-| `RINGBUF_SIZE` | 32 KB | Dung lượng ring buffer chứa bản tin DATA |
-| `EXEC_SLOTS` | 1024 | Số slot của bảng thời gian, phải lớn hơn số item tối đa trong ring buffer |
-| `CAPTURE_TASK_PRIO` | 3 | Độ ưu tiên của `uart_tx_task` (mức 2) |
+| `RINGBUF_SIZE` | 32 KB | Dung lượng ring buffer chứa raw frame |
+| `UART_TASK_PRIO` | 3 | Độ ưu tiên của `uart_tx_task` (mức 2) |
 | `UART_TX_BUF_SIZE` | 8192 byte | Bộ đệm TX của driver UART |
 | `PCAP_UART_NUM` | UART0 | Kênh phát dữ liệu nhị phân |
 | UART | 921600, 8N1 | Tốc độ và định dạng serial |
 
-Ring buffer kiểu `RINGBUF_TYPE_NOSPLIT` dùng thêm khoảng 8 byte header nội bộ cho mỗi item. Một frame 1400 byte chiếm khoảng 1426 byte. Với 32 KB, ring buffer chứa tối đa khoảng 800 frame nhỏ nhất, nên `EXEC_SLOTS = 1024` đủ để slot không bị đè trước khi được đọc.
+Ring buffer kiểu `RINGBUF_TYPE_NOSPLIT` dùng thêm khoảng 8 byte header nội bộ cho mỗi item. Item lớn hơn khoảng một nửa dung lượng ring buffer sẽ không gửi được.
 
 ### Script Python (`esp32_wireshark.py`)
 
@@ -145,12 +132,9 @@ BAUD_RATE = 921600
 ESP32_IP = "172.20.10.10"
 UDP_PORT = 8080
 WIRESHARK_PATH = r"C:\Program Files\Wireshark\Wireshark.exe"
-
-PENDING_MAX = 256           # số frame DATA tối đa chờ TIME
-PENDING_TIMEOUT_S = 0.5     # quá hạn thì đẩy Wireshark không kèm thời gian
 ```
 
-`ESP32_IP` phải khớp IP tĩnh trong firmware; `MAX_FRAME` trong script phải khớp firmware.
+`ESP32_IP` phải khớp IP tĩnh trong firmware.
 
 ## Build và flash firmware
 
@@ -190,22 +174,14 @@ Firmware chạy `test_tx_task()` sau khi có IP: đợi 3 giây rồi gửi UDP 
 
 Mỗi chiều dùng payload `32, 64, 128, 256, 512, 1024, 1400` byte, 50 gói mỗi kích thước. Firmware gửi cách 15 ms, nghỉ 200 ms giữa các kích thước; PC gửi cách 20 ms, nghỉ 500 ms.
 
-Khi dừng, script in dòng tổng kết:
-
-```text
-[i] DATA nhận: N | ghép TIME: N | thiếu TIME: N | TIME mồ côi: N | drop trên ESP32 (lỗ seq): N
-```
-
-- **thiếu TIME**: DATA tới nhưng `uart_tx_task` không đọc được slot thời gian (hiếm; xảy ra khi producer bị preempt quá 1 tick hoặc slot bị đè).
-- **TIME mồ côi**: TIME tới nhưng DATA cùng seq không có; với firmware hiện tại giá trị này bằng 0 trừ khi dữ liệu UART bị lỗi.
-- **lỗ seq**: số seq không có DATA, tức là số frame bị mất trên ESP32.
+Khi dừng, script in tổng số frame nhận được rồi xuất bốn bảng.
 
 ## Phân loại và thống kê gói UDP
 
-Chỉ các frame đã ghép được `exec_us` mới đưa vào thống kê. Script kiểm tra IPv4/UDP với source hoặc destination port 8080:
+Script kiểm tra IPv4/UDP với source hoặc destination port 8080:
 
-- `TEST_TX`: `dir = TX` và source IP là IP ESP32.
-- `TEST_RX`: `dir = RX` và destination IP là IP ESP32.
+- `TEST_TX`: source IP là IP ESP32.
+- `TEST_RX`: destination IP là IP ESP32.
 
 Bộ lọc giả định Ethernet header 14 byte và IPv4 header không có option; VLAN, IPv6 hay IPv4 options không được nhận diện. Wireshark vẫn nhận mọi frame, độc lập với bộ lọc CSV.
 
@@ -213,21 +189,21 @@ Bộ lọc giả định Ethernet header 14 byte và IPv4 header không có opti
 
 | File | Nội dung |
 |---|---|
-| `hook_latency_test_tx_raw.csv` | Từng gói TEST_TX |
-| `hook_latency_test_tx_summary.csv` | Thống kê TEST_TX theo kích thước frame |
-| `hook_latency_test_rx_raw.csv` | Từng gói TEST_RX |
-| `hook_latency_test_rx_summary.csv` | Thống kê TEST_RX theo kích thước frame |
+| `capture_test_tx_raw.csv` | Từng gói TEST_TX |
+| `capture_test_tx_summary.csv` | Thống kê TEST_TX theo kích thước frame |
+| `capture_test_rx_raw.csv` | Từng gói TEST_RX |
+| `capture_test_rx_summary.csv` | Thống kê TEST_RX theo kích thước frame |
 
 Cột của file raw:
 
 - `STT`: số thứ tự.
-- `Kich_Thuoc_Bytes`: độ dài frame tại hook.
-- `Thoi_Gian_Sec`: `ts_us` của ESP32 tính bằng giây từ lúc boot.
+- `Kich_Thuoc_Bytes`: độ dài frame tại hook (payload + 42 byte Ethernet/IPv4/UDP).
+- `Thoi_Gian_Sec`: thời điểm PC nhận frame, tính từ lúc script khởi động.
 - `Do_Tre_us`: `exec_us`, thời gian thực thi `capture()`.
 
-File summary có số lần thu, min/max, trung bình và độ lệch chuẩn. CSV mã hóa UTF-8 có BOM để mở bằng Excel.
+File summary theo từng kích thước có số gói bắt được, min/max, trung bình, độ lệch chuẩn của `exec_us` và tỷ lệ bắt được (so với 50 gói đã gửi). CSV mã hóa UTF-8 có BOM để mở bằng Excel.
 
-Các CSV đang có sẵn trong repository là kết quả của phiên bản cũ (malloc + queue) và sẽ bị ghi đè khi chạy lại. Ở phiên bản mới, `exec_us` còn bao gồm `xRingbufferSendComplete`, nên hai bộ số không so sánh trực tiếp được.
+Các file `hook_latency_test_*.csv` đang có trong repository là kết quả của phiên bản cũ (malloc + queue, rồi seq + bảng slot); cách đo khác nên không so sánh trực tiếp được.
 
 ## Cấu trúc repository
 
@@ -235,20 +211,21 @@ Các CSV đang có sẵn trong repository là kết quả của phiên bản cũ
 .
 ├── CMakeLists.txt              # Khai báo project ESP-IDF
 ├── README.md
-├── esp32_wireshark.py          # Đọc UART, ghép DATA/TIME, pcapng -> Wireshark, thống kê
+├── esp32_wireshark.py          # Đọc UART, tách frame + exec_us, pcapng -> Wireshark, thống kê
 ├── main/
 │   ├── CMakeLists.txt          # Component, esp_ringbuf, linker wrappers
 │   └── test_esp_main.c         # Firmware ESP32
 ├── sdkconfig                   # Cấu hình ESP-IDF
-└── hook_latency_test_*.csv     # Kết quả đã xuất
+├── capture_test_*.csv          # Kết quả xuất (phiên bản hiện tại)
+└── hook_latency_test_*.csv     # Kết quả của phiên bản cũ
 ```
 
 ## Giới hạn và lưu ý
 
-- Frame bị bỏ nếu buffer không hợp lệ, dài dưới 14 hoặc trên 2000 byte, hoặc ring buffer không còn chỗ. Số frame bị bỏ được suy ra từ lỗ `seq`.
+- Frame bị bỏ nếu ring buffer không còn chỗ. Firmware không đếm số frame bị bỏ; tỷ lệ bắt được của gói test trong file summary cho biết mức mất mát.
 - UART 921600 baud chỉ đạt khoảng 90 KB/s. Khi tải lớn hơn, ring buffer đầy dần và frame bị drop.
-- `exec_us` chỉ là thời gian xử lý trong `capture()`, không phải độ trễ Wi-Fi, IP stack, UART hay độ trễ đầu-cuối.
-- Thời gian trên Wireshark được suy từ đồng hồ PC tại frame đầu tiên cộng `ts_us`, nên có thể lệch tuyệt đối vài ms; khoảng cách giữa các gói là chính xác theo `esp_timer`.
+- `exec_us` chỉ là thời gian xử lý trong `capture()`, không phải độ trễ Wi-Fi, IP stack, UART hay độ trễ đầu-cuối. Độ phân giải 1 µs (`esp_timer`); nếu task bị preempt giữa chừng thì giá trị sẽ lớn bất thường.
+- Thời gian trên Wireshark là lúc PC nhận frame, trễ hơn lúc frame đi qua hook (do hàng đợi ring buffer và UART) cỡ vài ms; khi tải cao, nhiều frame có thể mang cùng thời điểm.
 - Dữ liệu frame được gửi nguyên dạng qua UART và có thể chứa thông tin nhạy cảm. Chỉ capture trên thiết bị và mạng bạn được phép kiểm tra.
 - Các hook dựa trên symbol nội bộ ESP-IDF, không phải API ổn định.
 
@@ -259,10 +236,10 @@ Các CSV đang có sẵn trong repository là kết quả của phiên bản cũ
 | Script không mở được COM | Đóng serial monitor/terminal khác, xác nhận đúng cổng |
 | Wireshark mở nhưng không có gói | Board đã chạy firmware mới chưa, baud 921600, UART0 không bị chương trình khác chiếm |
 | Wireshark không mở | Kiểm tra `WIRESHARK_PATH` |
-| Nhiều `capture_exec_us=N/A` / lỗ seq lớn | Tải vượt băng thông UART; giảm tải, tăng `RINGBUF_SIZE` |
-| Không có TEST_TX | `TARGET_IP` phải là IP máy tính; port 8080 không bị firewall chặn |
+| Tỷ lệ bắt được thấp | Tải vượt băng thông UART; giảm tải, tăng `RINGBUF_SIZE` |
+| Không có TEST_TX, Wireshark chỉ thấy ARP "Who has `TARGET_IP`" | `TARGET_IP` phải là IP thật của máy tính trên cùng mạng (xem `ipconfig`) |
 | Không có TEST_RX | ESP32 đã có IP 172.20.10.10; PC gửi được tới ESP32 |
-| Có gói trên Wireshark nhưng CSV trống | Gói không phải IPv4/UDP port 8080, hoặc không ghép được TIME |
+| Có gói trên Wireshark nhưng CSV trống | Gói không phải IPv4/UDP port 8080 |
 | Build lỗi `freertos/ringbuf.h` | Kiểm tra `esp_ringbuf` trong `REQUIRES` của `main/CMakeLists.txt` |
 | CSV không ghi được | Đóng file trong Excel rồi chạy lại |
 
