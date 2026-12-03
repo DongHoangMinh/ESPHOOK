@@ -17,8 +17,8 @@
 
 #include "lwip/sockets.h"
 
-#define WIFI_SSID "M"
-#define WIFI_PASS "12345678"
+#define WIFI_SSID "your-ssid"
+#define WIFI_PASS "your-password"
 
 #define TARGET_IP "172.20.10.3"
 #define TARGET_PORT 8080
